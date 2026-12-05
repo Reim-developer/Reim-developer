@@ -5,52 +5,66 @@
 - Age: 19
 
 ```cpp
-#include <array>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <iostream>
-#include <utility>
+#include <string_view>
 
-// Recursive template specialization. Each instantiation is
-// computed once, so the recursion is memoized by the compiler.
-template <std::size_t N, std::size_t K>
-struct binomial {
-    static constexpr std::size_t value =
-        binomial<N - 1, K - 1>::value + binomial<N - 1, K>::value;
+// Compile-time fixed string: a structural type, usable as a
+// non-type template parameter.
+template <std::size_t N>
+struct fixed_string {
+    char data[N]{};
+    constexpr fixed_string(const char (&str)[N]) {
+        for (std::size_t i = 0; i < N; ++i) data[i] = str[i];
+    }
+    constexpr std::string_view view() const { return {data, N - 1}; }
 };
 template <std::size_t N>
-struct binomial<N, 0> { static constexpr std::size_t value = 1; };
-template <std::size_t N>
-struct binomial<N, N> { static constexpr std::size_t value = 1; };
-template <>
-struct binomial<0, 0> { static constexpr std::size_t value = 1; };
+fixed_string(const char (&)[N]) -> fixed_string<N>;
 
-// Type-level list processing: fold over a type pack.
-template <typename... Ts>
-struct type_list {};
-
-template <typename List>
-struct total_size;
-template <typename... Ts>
-struct total_size<type_list<Ts...>> {
-    static constexpr std::size_t value = (sizeof(Ts) + ... + 0);
+// Recursive template specialization: FNV-1a hash of a
+// compile-time string, one character per instantiation.
+template <fixed_string S, std::size_t I>
+struct fnv1a_step {
+    static constexpr std::uint64_t value =
+        (fnv1a_step<S, I - 1>::value ^
+         static_cast<std::uint64_t>(static_cast<unsigned char>(S.data[I - 1]))) *
+        1099511628211ULL;
 };
-
-// Expand an index sequence into a compile-time array.
-template <std::size_t... Is>
-constexpr std::array<std::size_t, sizeof...(Is)>
-pascal_row(std::index_sequence<Is...>) {
-    return {binomial<sizeof...(Is) - 1, Is>::value...};
+template <fixed_string S>
+struct fnv1a_step<S, 0> {
+    static constexpr std::uint64_t value = 14695981039346656037ULL;
+};
+template <fixed_string S>
+constexpr std::uint64_t fnv1a() {
+    return fnv1a_step<S, S.view().size()>::value;
 }
 
-int main() {
-    static_assert(binomial<20, 10>::value == 184756);
-    static_assert(
-        total_size<type_list<std::uint8_t, std::uint32_t, std::uint64_t>>::value == 13);
+// CRTP: static polymorphism without virtual dispatch.
+template <typename Derived>
+struct greeter {
+    void greet() const { std::cout << Derived::message.view() << '\n'; }
+};
 
-    constexpr auto row = pascal_row(std::make_index_sequence<8>{});
-    for (std::size_t v : row) std::cout << v << ' ';
-    std::cout << '\n';
+// Concept: any type carrying a compile-time message.
+template <typename T>
+concept Greeter = requires {
+    { T::message.view() } -> std::convertible_to<std::string_view>;
+};
+
+struct earth_greeter : greeter<earth_greeter> {
+    static constexpr fixed_string message{"Hello Earth!"};
+};
+
+template <Greeter G>
+void run(const G& g) { g.greet(); }
+
+int main() {
+    static_assert(earth_greeter::message.view() == "Hello Earth!");
+    static_assert(fnv1a<earth_greeter::message>() == 0x3db232dc8df9ee1eULL);
+    run(earth_greeter{});
 }
 ```
 
