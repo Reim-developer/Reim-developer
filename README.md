@@ -5,6 +5,7 @@
 - Age: 19
 
 ```cpp
+#include <array>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
@@ -19,10 +20,73 @@ struct fixed_string {
     constexpr fixed_string(const char (&str)[N]) {
         for (std::size_t i = 0; i < N; ++i) data[i] = str[i];
     }
+    constexpr fixed_string(const std::array<char, N>& arr) {
+        for (std::size_t i = 0; i < N; ++i) data[i] = arr[i];
+    }
     constexpr std::string_view view() const { return {data, N - 1}; }
 };
 template <std::size_t N>
 fixed_string(const char (&)[N]) -> fixed_string<N>;
+
+// Keystream byte for position i: splitmix64 finalizer.
+constexpr std::uint8_t key_byte(std::size_t i) {
+    std::uint64_t z = 0x9E3779B97F4A7C15ULL + i;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return static_cast<std::uint8_t>((z ^ (z >> 31)) >> 56);
+}
+
+constexpr std::uint8_t rotl(std::uint8_t x, unsigned r) {
+    return static_cast<std::uint8_t>((x << r) | (x >> (8 - r)));
+}
+constexpr std::uint8_t rotr(std::uint8_t x, unsigned r) {
+    return static_cast<std::uint8_t>((x >> r) | (x << (8 - r)));
+}
+
+// Compile-time obfuscation, three layers per byte:
+// XOR with the keystream, rotate left by a position-dependent
+// amount, store in reverse order. Only ciphertext is stored.
+template <fixed_string S>
+struct obfuscated {
+    static constexpr std::size_t size() { return S.view().size(); }
+
+    static constexpr std::array<char, size()> cipher = [] {
+        std::array<char, size()> out{};
+        for (std::size_t i = 0; i < size(); ++i) {
+            auto x = static_cast<std::uint8_t>(S.data[i]);
+            x = static_cast<std::uint8_t>(x ^ key_byte(i));
+            x = rotl(x, static_cast<unsigned>(i % 7) + 1);
+            out[size() - 1 - i] = static_cast<char>(x);
+        }
+        return out;
+    }();
+
+    // Decrypt at runtime. Writes go through a volatile pointer
+    // so the optimizer cannot fold the plaintext back into
+    // the binary as a constant.
+    void decrypt(char* out) const {
+        volatile char* sink = out;
+        for (std::size_t i = 0; i < size(); ++i) {
+            auto x = static_cast<std::uint8_t>(cipher[size() - 1 - i]);
+            x = rotr(x, static_cast<unsigned>(i % 7) + 1);
+            x = static_cast<std::uint8_t>(x ^ key_byte(i));
+            sink[i] = static_cast<char>(x);
+        }
+    }
+
+    // The same decryption at compile time, for static checks.
+    static consteval auto decrypt_consteval() {
+        std::array<char, size() + 1> out{};
+        for (std::size_t i = 0; i < size(); ++i) {
+            auto x = static_cast<std::uint8_t>(cipher[size() - 1 - i]);
+            x = rotr(x, static_cast<unsigned>(i % 7) + 1);
+            x = static_cast<std::uint8_t>(x ^ key_byte(i));
+            out[i] = static_cast<char>(x);
+        }
+        out[size()] = '\0';
+        return fixed_string<size() + 1>{out};
+    }
+};
 
 // Recursive template specialization: FNV-1a hash of a
 // compile-time string, one character per instantiation.
@@ -45,25 +109,30 @@ constexpr std::uint64_t fnv1a() {
 // CRTP: static polymorphism without virtual dispatch.
 template <typename Derived>
 struct greeter {
-    void greet() const { std::cout << Derived::message.view() << '\n'; }
+    void greet() const {
+        char buf[Derived::message.size()];
+        Derived::message.decrypt(buf);
+        std::cout << std::string_view{buf, sizeof buf} << '\n';
+    }
 };
 
-// Concept: any type carrying a compile-time message.
+// Concept: any type carrying an obfuscated compile-time message.
 template <typename T>
-concept Greeter = requires {
-    { T::message.view() } -> std::convertible_to<std::string_view>;
+concept Greeter = requires(const T& t, char* buf) {
+    { T::message.size() } -> std::convertible_to<std::size_t>;
+    t.message.decrypt(buf);
 };
 
 struct earth_greeter : greeter<earth_greeter> {
-    static constexpr fixed_string message{"Hello Earth!"};
+    static constexpr obfuscated<fixed_string{"Hello Earth!"}> message{};
 };
 
 template <Greeter G>
 void run(const G& g) { g.greet(); }
 
 int main() {
-    static_assert(earth_greeter::message.view() == "Hello Earth!");
-    static_assert(fnv1a<earth_greeter::message>() == 0x3db232dc8df9ee1eULL);
+    constexpr auto plain = earth_greeter::message.decrypt_consteval();
+    static_assert(fnv1a<plain>() == 0x3db232dc8df9ee1eULL);
     run(earth_greeter{});
 }
 ```
