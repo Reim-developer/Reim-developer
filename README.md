@@ -1,5 +1,9 @@
 # Reim
 
+- Name: Reim or Schéhérazade
+- D.O.B: 16/03
+- Age: 19
+
 C and C++ libraries.
 
 ## C
